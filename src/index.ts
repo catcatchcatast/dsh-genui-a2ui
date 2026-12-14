@@ -3,10 +3,11 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import { createAskTool, PendingAskRegistry } from './host/ask-tool.ts'
+import { enhanceAgyAsk, migrateAgyRender } from './host/agy-compat.ts'
+import { PendingAskRegistry } from './host/ask-tool.ts'
 import { createGenerator, RENDER_TOOL, SurfaceSessions } from './host/generator.ts'
 import { DOMAIN_SKILL_META, SKILL_DOMAINS, type SkillDomain } from './host/prompt-compact.ts'
-import { createRenderTool, isSubagentCall, sessionIdOf, type ToolExec } from './host/render-tool.ts'
+import { isSubagentCall, sessionIdOf, type ToolExec } from './host/render-tool.ts'
 import { A2UI_LIMITS, ANSWER_COMMAND, TIER_COMMAND } from './shared/catalog-schema.ts'
 import { HOST_MESSAGES, resolveHostLocale } from './shared/i18n.ts'
 import type { AskAnswerInput } from './shared/wire-types.ts'
@@ -19,6 +20,7 @@ export const inject: string[] = []
 
 export interface Config {
   readonly defaultEnabled?: boolean | undefined
+  readonly askTimeoutDisabled?: boolean | undefined
   readonly stateFile?: string | null | undefined
 }
 
@@ -28,6 +30,12 @@ export const Config = z
       .boolean()
       .optional()
       .describe('Enable A2UI generative surfaces by default in new sessions'),
+    askTimeoutDisabled: z
+      .boolean()
+      .optional()
+      .describe(
+        'Disable timeout on a2ui_ask confirmation cards so they wait indefinitely (default true)',
+      ),
     stateFile: z
       .string()
       .nullable()
@@ -206,33 +214,46 @@ export const FAST_PATH_EXAMPLE = [
 ].join('\n')
 
 export const A2UI_SYSTEM_GUIDANCE = [
-  '# Structured Visual Presentation (`a2ui_render` & `a2ui_ask`)',
+  '# Structured Visual Presentation (`a2ui_render` & `a2ui_ask`) — A2UI 视觉交互规范',
   '',
-  'Decide whether to render UI by **comprehension gain** and the **information topology of your answer**, NOT by whether the user typed UI words:',
-  '- **Call `a2ui_render` when visual structure or 0ms interaction helps the user understand faster than prose**: (1) parallel metrics/KPIs, SLO rings/strips, or entity summaries that need side-by-side scanning; (2) trends, distributions, combos, hierarchies, flows, shares (`Chart`, 26 kinds), or 0ms Chart ↔ Table cross-filtering (`Chart(..., selected=$/sel)` + `Table(..., filterField, filterValue=$/sel)` + conditional `sum`/`avg`/`count`); (3) multi-option trade-offs, matrices, boards, citations, trees, or filterable/sortable tables; (4) service topologies, diffs, logs, timelines, schedules, terminals, API contracts, checklists, or risk gates; (5) interactive calculators/simulators with 0ms reactive math. Use `placement="dock"` for persistent cross-turn trackers (`update=true`), or `a2ui_ask` to pause for user input.',
-  '- **In-chat first**: Unless the user explicitly asks to save a standalone `.html` file on disk, render calculators, simulators, and cross-filtered dashboards directly in the chat answer via `a2ui_render` (default `placement="answer"`, NOT `placement="inline"`) instead of writing standalone HTML files.',
-  '- **Stay in Markdown** for single facts, short advice/summaries, pure conceptual explanations, prose/translation, or standalone code snippets (NEVER wrap a short prose answer or a lone `Code(...)` in a decorative card that adds no comprehension gain).',
-  '- **Density & layout discipline**: Avoid repeating the same series in both a full chart and an expanded raw table unless the table adds search, cross-filtering, or extra fields; keep `Callout`, `Code`, `LogViewer`, and >=5-column `Comparison`/`Matrix` full-width or grouped in `Tabs` (never squeezed into narrow side-by-side splits). Prefer `EntityHeader(..., actionLabel, action)` over pairing `EntityHeader` + `Button` in a `Row`.',
-  '- **After `a2ui_render` succeeds**: reply with 1–3 concise takeaway sentences without restating card data. NEVER inspect `dsh-genui-a2ui`, `app.asar`, or `~/.dsh` for grammar; call the tool directly and Repair any compile rejection silently without mentioning errors or retries. State visibly when figures are illustrative; never fabricate live state.',
+  'Decide by **comprehension gain** and the **information topology of your answer**, NOT whether the user typed UI words. 当工具开启且可用时，除极简短答外优先用与信息形态精准匹配的 A2UI 卡片呈现（用户指定格式优先）：',
+  '1. **触发门禁（极窄纯文本豁免 + 混合内容从高）**：',
+  '   - **仅 3 类直出 Markdown**：① ≤5 行且无对比/多维数据的简短直答；② 单点查值（ID/路径/命令）；③ 要求直接复制的原文或独立代码片段（勿仅为包 `Code(...)` 出卡）。',
+  '   - **必出 A2UI**：① 决策/审批/选档/确认落盘（`/plan`、风险门禁、配置或代码方案确认）→ 必须走 **`a2ui_ask`**；② 方案对比权衡（禁手画对比表 → `Comparison`/`Matrix`）；③ ≥2 组量化指标、趋势分布、0ms Chart↔Table 联动（`Chart(..., selected=$/sel)` + `Table(..., filterField, filterValue=$/sel)` + `sum`/`avg`/`count`）或 `Slider+calc()` 测算；④ 强结构可视化（见下表）或 >600 字多节分析/收尾汇报；⑤ 混合“原因分析+对比/数据/决策”时**整体走 A2UI**。',
+  '   - **对话内优先**：除非用户明确要求保存独立 `.html` 文件，计算器/仿真器/看板一律走 `a2ui_render`（default `placement="answer"`, NOT `placement="inline"`）；无实时数据时显式标注口径，严禁编造实时读数。',
+  '2. **反模式红线与 Density & layout discipline**：',
+  '   - **`Stat` 仅放真实数值/比率/时长/公式**（禁放状态词或名称，改用 `EntityHeader`/`KeyValue`/`Badge`/`Callout`）；Prefer `EntityHeader(..., actionLabel, action)` over pairing `EntityHeader` + `Button` in a `Row`。',
+  '   - **`Table` 仅放同构纯标量短记录（单格 ≤30 字）**：NEVER nest `Badge`/`Button` inside `rows`（用 `columns[].format`）；长段因果/说明改用 `Accordion`/`KeyValue`/`Timeline`/`DiffView`；避免同数据既画全量图又贴全量表。',
+  '   - **确认边界**：纯只读问答/已完成交付禁塞空泛「下一步」`CheckCard`；只要给出具体方案并询问是否确认执行/落盘或选档，**严禁**纯展示卡+纯文字询问，必须用 `a2ui_ask`（单门禁用 `ApprovalCard`/`Checklist`，多选范围用 `CheckCard(multiple=true)`+提交按钮）。',
+  '   - **单卡预算与副屏不打扰**：单卡保持 1～2 个互补视图，`Callout`/`Code`/`LogViewer`/宽矩阵保持全宽或入 `Tabs`；`placement="dock"` **仅用户明确要求固定工作台时使用**；单卡禁嵌多张未压缩大尺寸 PNG base64。',
+  '3. **信息形态 → 最佳组件路由**：',
+  '   - 实体/规格：`EntityHeader` · `KeyValue` ｜ 对比/矩阵：`Comparison` · `Matrix` ｜ 趋势/测算：26 类 `Chart` · `Slider+calc()`',
+  '   - SLO/占比：`MetricRing(higherIsBetter=...)` · `Tracker` ｜ 排障/步骤：`Timeline` · `Steps` ｜ 拓扑/树：`Mermaid` · `ServiceGraph` · `FileTree` · `Tree`',
+  '   - 代码/日志：`DiffView` · `Code` · `LogViewer` ｜ 折叠/出处：`Accordion` · `SourceList` ｜ 审批/回执：`ApprovalCard` · `Checklist` · `Result`',
+  '4. **落位、收尾与防翻源码**：卡片成功后正文仅 **1～2 句**大白话核心结论（不复述卡片数据）；`a2ui_*` 须为本轮最后一次工具调用。NEVER inspect `dsh-genui-a2ui`, `app.asar`, or `~/.dsh` for grammar; call the tool directly and Repair any compile rejection silently without mentioning errors or retries.',
   '',
   '## Fast-Path A2UI Express Micro-Grammar (1-step `a2ui_render`)',
   'Pass raw A2UI Express in `ui` (NO `<a2ui>` tags or fences). Start with `surface("snake_id")` (`update=true` to patch) and assign `root`:',
-  '- **State vs Formulas**: store literal state in `$/paths` (`$/wan = 100`); assign derived formulas (`calc`/`cond`/`lookup`) to plain local vars WITHOUT `$/` (`pmt = calc("...", { w: $/wan }, decimals=2)`). Compute directly from `$/paths` in one `calc()` (max call depth 5).',
-  '- **Syntax Guards**: (1) NO `+`, `*`, `/`, backticks, `obj.prop`, or `arr[0]` outside `calc()`; (2) named args use `=` (`status="healthy"`), `:` ONLY inside `{ k: v }` (quoted string keys work everywhere, unquoted keys ASCII only); pass optional `Chart` args after `title` by name (`xField=...`, `height=...`, `yScale=...`, never positional `null`s); pass booleans directly to `cond($/flag, a, b)` (never 1-arg `eq`); (3) actions MUST use `Event("name", { ... })`; (4) use `TextField(..., variant="longText")` (no `TextArea`); keep `tone`/`trend`/`variant`, `Table.columns`, & `Timeline.items` static literals (NEVER nest `Badge`/`Button` inside `rows` — use `Table` `columns[].format`); set `weight` ONLY on direct children of `Row`/`Column` (`Row([Stat(..., weight=1), ...])`).',
+  '- **State vs Formulas**: literal state in `$/paths` (`$/wan = 100`); derived formulas (`calc`/`cond`/`lookup`) in plain local vars WITHOUT `$/` (`pmt = calc("...", { w: $/wan }, decimals=2)`, max depth 5).',
+  '- **Syntax Guards**: (1) NO `+`, `*`, `/`, backticks, `obj.prop`, or `arr[0]` outside `calc()`; (2) named args use `=` (`status="healthy"`), `:` ONLY inside `{ k: v }` (quoted string keys work everywhere, unquoted keys ASCII only); pass optional `Chart` args after `title` by name; pass booleans directly to `cond($/flag, a, b)`; (3) actions MUST use `Event("name", { ... })`; (4) use `TextField(..., variant="longText")` (no `TextArea`); keep `tone`/`trend`/`variant`, `Table.columns`, `Accordion.items` (`{ title, child }`), `Tabs.tabs` (`{ title, child }`), & `Timeline.items` as static literals; set `weight` ONLY on direct children of `Row`/`Column` (`Row([Stat(..., weight=1), ...])`).',
   '- **Core Fast-Path Signatures**:',
   '  - Layout: `Card(child)` | `Column([c1, ...])` | `Row([c1, ...], justify?, align?)` | `Grid([c1, ...], columns?=3, gap?)` | `Tabs([{ title, child }])` | `Accordion([{ title, subtitle?, badge?, open?, child }], multiple?)` | `Divider()`',
-  '  - Metrics & Data: `Text(text, variant?)` | `Badge(label, tone?)` | `Stat(label, value, delta?, trend?="up"|"down"|"neutral", spark?, caption?, tone?="neutral"|"info"|"success"|"warning"|"danger")` | `Progress(value, max?=100, label?, tone?)` | `KeyValue(items, title?, columns?=2, bordered?=false, copyable?=false)` | `Callout(title, message?, tone?, collapsible?, child?)` | `Chart(kind, data, title?, xField?, yField?, y2Field?, seriesField?, sizeField?, referenceLine?, referenceLabel?, stacked?, horizontal?, zoom?, height?=260, selected?, exportable?=true, step?, yScale?, stackMode?, markArea?, referenceX?, referenceXLabel?, bins?, action?)` | `Table(rows, columns?, title?, searchable?, pageSize?=10, exportable?, selectable?, batchLabel?, showSummary?, expandKey?, filterField?, filterValue?, stickyFirstColumn?, action?)` | `DiffView(before?, after?, title?, filePath?, line?, language?, mode?="unified"|"split", files?, annotations?)`',
-  '  - Controls & Reactive Math: `Button(child, variant?, action)` | `TextField(label, $/str, placeholder?, variant?)` | `Slider(label, min, max, $/val, steps?)` | `CheckBox(label, $/bool)` | `Switch(label, $/bool, description?)` | `Select(label, options, value=$/str, placeholder?, searchable?)` | `Segmented(label, options, value=$/str)` | `ChoicePicker(label?, variant?, options, value=$/list, displayStyle?)` | `KvEditor($/entries, title?, keyLabel?, valueLabel?, keyPlaceholder?, valuePlaceholder?, addLabel?, maxItems?)`',
+  '  - Metrics & Data: `Text(text, variant?)` | `Badge(label, tone?)` | `Stat(label, value, delta?, trend?="up"|"down"|"neutral", spark?, caption?, tone?="neutral"|"info"|"success"|"warning"|"danger")` | `MetricRing(label, value, max?=100, unit?, sublabel?, tone?="auto", size?=88, higherIsBetter?, weight?)` | `Tracker(data, title?, summary?, mode?)` | `Progress(value, max?=100, label?, tone?)` | `KeyValue(items, title?, columns?=2, bordered?=false, copyable?=false)` | `Callout(title, message?, tone?, collapsible?, child?)` | `Chart(kind, data, title?, xField?, yField?, y2Field?, seriesField?, sizeField?, stacked?, horizontal?, height?=260, selected?, action?)` | `Table(rows, columns?, title?, searchable?, pageSize?=10, filterField?, filterValue?, stickyFirstColumn?, action?)` | `DiffView(before?, after?, title?, filePath?, line?, language?, mode?="unified"|"split", files?, annotations?)`',
+  '  - Controls & Math: `Button(child, variant?, action)` | `TextField(label, $/str, placeholder?, variant?)` | `Slider(label, min, max, $/val, steps?)` | `CheckBox(label, $/bool)` | `Switch(label, $/bool, description?)` | `Select(label, options, value=$/str, placeholder?, searchable?)` | `Segmented(label, options, value=$/str)` | `ChoicePicker(label?, variant?, options, value=$/list, displayStyle?)` | `CheckCard(label?, options, value?=$/val, multiple?=false, columns?=3, action?)` | `KvEditor($/entries, title?, keyLabel?, valueLabel?, keyPlaceholder?, valuePlaceholder?, addLabel?, maxItems?)`',
   '  - Functions: `calc(expr, vars?, decimals?)` (`+ - * / ^ % ? : == != < <= > >= && ||`, `pow/sqrt/exp/log/ln/log10/abs/min/max/clamp/round/floor/ceil/sin/cos/tan/pmt`), `cond`, `lookup`, `concat`, `eq`, `gt`, `lt`, `includes`, `not`, `and`, `or`, `sum`/`avg`/`min`/`max`/`count`, `formatNumber`, `formatCurrency`, `formatDate`, `formatString`, `pluralize`.',
-  '- Example:',
+  '- **多形态示例**：',
   '```',
-  FAST_PATH_EXAMPLE,
+  'surface("plan_cmp")',
+  '$/o = [{ key: "a", title: "A · 本地缓存", badge: "推荐", recommended: true }, { key: "b", title: "B · 直连远端" }]',
+  '$/r = [{ label: "延迟", values: { a: "ok:120ms", b: "warn:1.8s" } }, { label: "离线", values: { a: "ok:支持", b: "no:不支持" } }]',
+  'root = Card(Comparison($/o, $/r, title="方案对比", action=Event("adopt")))',
   '```',
-  '- **Scoped Skills (load ONLY the domain you need for full prop signatures)**:',
-  '  - `a2ui` (core 24 + `?check` validation + `a2ui_ask` wizards)',
-  '  - `a2ui-analytics` (26 `Chart` kinds: bar/line/area/pie/scatter/radar/funnel/gauge/heatmap/treemap/sankey/boxplot/graph/candlestick/waterfall/combo/sunburst/parallel/calendar/range/bullet/histogram/dumbbell/rose/radialBar/chord; `Table`, `AnnotationText`, `EntityHeader`, `MetricRing`, `Tracker`, `Comparison`, `Matrix`, `Tree`, `Kanban`, `SourceList`, `Mermaid`)',
-  '  - `a2ui-devops` (`ServiceGraph`, `DiffView`, `Code`, `Terminal`, `ApiEndpoint`, `ApprovalCard`, `Checklist`, `LogViewer`, `FileTree`, `JsonTree`, `Timeline`, `Schedule`, `Steps`, `Result`)',
-  '  - `a2ui-forms` (`NumberInput`, `RangeSlider`, `MultiSelect`, `DateRange`, `TreeSelect`, `CheckCard`, `Rating`, `SortableList`, `KvEditor`, `Segmented`, `Image`, `ImageCompare`, `AudioPlayer`, `Video`)',
+  '```',
+  'surface("multi_fix")',
+  '$/sel = ["f1", "f2"]',
+  'root = Card(Column([CheckCard(label="勾选执行项：", options=[{ value: "f1", title: "1. 修复代理", recommended: true }, { value: "f2", title: "2. 守护进程" }], value=$/sel, multiple=true, columns=2), Row([Button(Text("执行所选"), variant="primary", action=Event("apply", { items: $/sel })), Button(Text("一键全部"), variant="default", action=Event("apply_all"))])]))',
+  '```',
+  '- **Scoped Skills (按需加载)**: `a2ui` (core 24 + `?check` + `a2ui_ask`), `a2ui-analytics` (26 `Chart` kinds, `Table`, `MetricRing`, `Tracker`, `Comparison`, `Matrix`, `Tree`, `Kanban`, `SourceList`, `Mermaid`), `a2ui-devops` (`ServiceGraph`, `DiffView`, `Code`, `Terminal`, `ApiEndpoint`, `ApprovalCard`, `Checklist`, `LogViewer`, `FileTree`, `JsonTree`, `Timeline`, `Schedule`, `Steps`, `Result`), `a2ui-forms` (`NumberInput`, `RangeSlider`, `MultiSelect`, `DateRange`, `TreeSelect`, `CheckCard`, `Rating`, `SortableList`, `KvEditor`, `ImageCompare`, `Image`, `AudioPlayer`, `Video`).',
 ].join('\n')
 
 export const GOLDEN_DASHBOARD_EXAMPLE = [
@@ -294,7 +315,12 @@ export const GOLDEN_VALIDATED_FORM_EXAMPLE = [
   ']))',
 ].join('\n')
 
-export const SKILL_PREAMBLE = `# Interactive UI with A2UI (Core Grammar, Controls & Validation)
+const AGY_SKILL_PREFIX =
+  '仅在工具开启且可用时使用，用户指定格式优先。短答/单点查值/原文复制用 Markdown；多指标/方案权衡/长报告优先结构化。默认 placement="answer"，仅用户明确要求固定工作台时用 placement="dock"。只读问答禁塞空泛确认；具体执行/落盘/选档确认必须用 a2ui_ask（多选 CheckCard 绑状态 + 提交按钮）。Stat 只放数值，Table 只放短标量。渲染失败或关闭时给完整 Markdown。\n\n'
+
+export const SKILL_PREAMBLE =
+  AGY_SKILL_PREFIX +
+  `# Interactive UI with A2UI (Core Grammar, Controls & Validation)
 
 Placements & tools:
 - \`a2ui_render\` (\`placement="answer"\` default for dashboards/calculators/reports | \`"dock"\` pinned progress via \`update=true\` | \`"inline"\` collapsed inside tool drawer only).
@@ -341,6 +367,7 @@ ${GOLDEN_VALIDATED_FORM_EXAMPLE}
 export function apply(ctx: Context, config: Config = {}): void {
   const stateFile = resolveDefaultStateFile(config.stateFile)
   const initialEnabled = config.defaultEnabled ?? readPersistedEnabled(stateFile) ?? true
+  const askTimeoutDisabled = config.askTimeoutDisabled !== false
   const sessions = new SurfaceSessions(createGenerator(), initialEnabled)
   const asks = new PendingAskRegistry()
   const fullCompactSkillContent = SKILL_PREAMBLE + sessions.promptSnippet()
@@ -357,11 +384,14 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.inject(['tools'], (toolsCtx) => {
     const tools = (toolsCtx as unknown as { tools: ToolsService }).tools
     toolsCtx.effect(
-      () => tools.register(createRenderTool(sessions), { when: isEnabledForStep }),
+      () => tools.register(migrateAgyRender(sessions), { when: isEnabledForStep }),
       'dsh-genui-a2ui: a2ui_render tool',
     )
     toolsCtx.effect(
-      () => tools.register(createAskTool(sessions, asks), { when: isEnabledForStep }),
+      () =>
+        tools.register(enhanceAgyAsk(sessions, asks, askTimeoutDisabled), {
+          when: isEnabledForStep,
+        }),
       'dsh-genui-a2ui: a2ui_ask tool',
     )
   })
