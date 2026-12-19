@@ -22,11 +22,15 @@ export interface ToolExec {
   readonly callId?: string
   readonly signal?: AbortSignal
   readonly agent?: {
+    readonly id?: string | number
     readonly options?: { readonly subagentDepth?: number }
     readonly session?: {
       readonly id?: string | number
       readonly header?: {
         readonly id?: string | number
+        readonly createdAt?: number
+        readonly parentSession?: string
+        readonly parentSessionId?: string
         readonly origin?: SessionOrigin
         readonly delegationDepth?: number
       }
@@ -50,7 +54,7 @@ const PARAMETERS = {
       type: 'string',
       enum: ['answer', 'inline', 'dock'],
       description:
-        '"answer" (default inline card below reply), "inline" (collapsed inside the tool-call drawer; tiny step cards only), or "dock" (only when user explicitly requests persistent workspace).',
+        '"answer" (default permanent card below reply), "inline" (collapsed inside the tool-call drawer), or "dock" (only when user explicitly requests workspace).',
     },
   },
   required: ['ui'],
@@ -153,7 +157,10 @@ function nonEmptyId(raw: unknown): string | undefined {
 
 export function sessionIdOf(exec: ToolExec | undefined): string {
   return (
-    nonEmptyId(exec?.agent?.session?.id) ?? nonEmptyId(exec?.agent?.session?.header?.id) ?? 'global'
+    nonEmptyId(exec?.agent?.session?.id) ??
+    nonEmptyId(exec?.agent?.session?.header?.id) ??
+    nonEmptyId(exec?.agent?.id) ??
+    'global'
   )
 }
 
@@ -184,16 +191,17 @@ export function createRenderTool(sessions: SurfaceSessions) {
   return {
     name: RENDER_TOOL,
     description:
-      'Render an inline A2UI 1.0 card (placement="answer" default; "dock" only on explicit request) whenever structured visuals beat prose: comparisons, >=2 metrics/trends/diagnostics, topologies/Mermaid, diffs/logs, 0ms calc(), or >600-char analysis (skip only <=5-line answers, single lookups, copy-paste text). Match widget to shape: KeyValue/EntityHeader, Comparison/Matrix, Timeline/Steps, DiffView/Code/LogViewer, ServiceGraph/FileTree/JsonTree/Tree, MetricRing/Tracker/26-kind Chart, Accordion/SourceList, Slider+calc(), short-cell Table (<=30c).',
+      'Render an inline A2UI 1.0 card (placement="answer" default; "dock" only on explicit request) whenever structured visuals beat prose: comparisons, >=2 metrics/trends/diagnostics, topologies/Mermaid, diffs/logs, 0ms calc(), or >600-char analysis (skip only <=5-line answers, single lookups, copy-paste text). Match widget to shape: KeyValue/EntityHeader, Comparison/Matrix, Timeline/Steps, DiffView/Code/LogViewer, ServiceGraph/FileTree/Tree/JsonTree, MetricRing/Tracker/26-kind Chart, Accordion/SourceList, Slider+calc(), short-cell Table (<=30c).',
     parameters: PARAMETERS,
     output: {
       schema: { type: 'object' },
       render(_args: unknown, value: RenderValue) {
         const ids = value.surfaceIds.length > 0 ? value.surfaceIds.join(', ') : 'none'
+        const hint = value.qualityHint ?? ''
         return [
           {
             type: 'text',
-            text: `UI rendered (surfaces: ${ids}, placement: ${value.placement}). The user sees it ${describePlacement(value.placement)}; reply in 1-2 concise sentences summarizing the key takeaway without repeating card details.${value.qualityHint ?? ''}`,
+            text: `UI rendered (surfaces: ${ids}, placement: ${value.placement}). The user sees it ${describePlacement(value.placement)}; do not restate it.${hint}`,
           },
         ]
       },

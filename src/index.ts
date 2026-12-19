@@ -4,24 +4,40 @@ import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { enhanceAgyAsk, migrateAgyRender } from './host/agy-compat.ts'
+import { a2uiAskProjectionDefinition } from './host/ask-projection.ts'
 import { PendingAskRegistry } from './host/ask-tool.ts'
 import { createGenerator, RENDER_TOOL, SurfaceSessions } from './host/generator.ts'
 import { DOMAIN_SKILL_META, SKILL_DOMAINS, type SkillDomain } from './host/prompt-compact.ts'
 import { isSubagentCall, sessionIdOf, type ToolExec } from './host/render-tool.ts'
+import {
+  A2UI_TOGGLE_RPC_ENDPOINT,
+  A2UI_TOGGLE_RPC_PATH,
+  readPersistedSwitchState,
+  recordDefaultTransition,
+  resolveDefaultAt,
+  writePersistedSwitchState,
+} from './host/switch-state.ts'
 import { A2UI_LIMITS, ANSWER_COMMAND, TIER_COMMAND } from './shared/catalog-schema.ts'
 import { HOST_MESSAGES, resolveHostLocale } from './shared/i18n.ts'
 import type { AskAnswerInput } from './shared/wire-types.ts'
 
 export type { SkillDomain }
-export { ANSWER_COMMAND, DOMAIN_SKILL_META, SKILL_DOMAINS, TIER_COMMAND }
+export {
+  A2UI_TOGGLE_RPC_ENDPOINT,
+  A2UI_TOGGLE_RPC_PATH,
+  ANSWER_COMMAND,
+  DOMAIN_SKILL_META,
+  SKILL_DOMAINS,
+  TIER_COMMAND,
+}
 
 export const name = 'dsh-genui-a2ui'
 export const inject: string[] = []
 
 export interface Config {
   readonly defaultEnabled?: boolean | undefined
-  readonly askTimeoutDisabled?: boolean | undefined
   readonly stateFile?: string | null | undefined
+  readonly askTimeoutDisabled?: boolean | undefined
 }
 
 export const Config = z
@@ -30,12 +46,6 @@ export const Config = z
       .boolean()
       .optional()
       .describe('Enable A2UI generative surfaces by default in new sessions'),
-    askTimeoutDisabled: z
-      .boolean()
-      .optional()
-      .describe(
-        'Disable timeout on a2ui_ask confirmation cards so they wait indefinitely (default true)',
-      ),
     stateFile: z
       .string()
       .nullable()
@@ -43,6 +53,10 @@ export const Config = z
       .describe(
         'Optional JSON file path to persist /a2ui on|off across Host restarts (null disables)',
       ),
+    askTimeoutDisabled: z
+      .boolean()
+      .optional()
+      .describe('Disable automatic timeout on a2ui_ask interactive prompts (default true)'),
   })
   .default({})
 
@@ -192,6 +206,33 @@ interface CommandsService {
     readonly handler: (invocation: CommandInvocation) => CommandResult | Promise<CommandResult>
   }): () => void
 }
+interface SessionHeaderLike {
+  readonly createdAt?: unknown
+  readonly parentSession?: unknown
+  readonly parentSessionId?: unknown
+}
+interface LiveSessionLike {
+  readonly id?: unknown
+  readonly header?: SessionHeaderLike
+}
+interface LiveAgentLike {
+  readonly id?: unknown
+  readonly session?: LiveSessionLike
+}
+interface HostLookupContext {
+  get?(key: string): unknown
+  emit?(event: string): void
+}
+interface ConnectionFetchService {
+  readonly fetch?: {
+    register?(route: {
+      readonly path: string
+      readonly methods: readonly string[]
+      readonly requestBody: 'buffered'
+      readonly fetch: (request: Request) => Promise<Response>
+    }): () => void
+  }
+}
 
 export const SYSTEM_PROMPT_SECTION_NAME = 'tool:a2ui'
 export const SYSTEM_PROMPT_SECTION_ORDER = 9200
@@ -214,46 +255,47 @@ export const FAST_PATH_EXAMPLE = [
 ].join('\n')
 
 export const A2UI_SYSTEM_GUIDANCE = [
-  '# Structured Visual Presentation (`a2ui_render` & `a2ui_ask`) — A2UI 视觉交互规范',
+  '# Structured Visual Presentation (`a2ui_render` & `a2ui_ask`)',
   '',
-  'Decide by **comprehension gain** and the **information topology of your answer**, NOT whether the user typed UI words. 当工具开启且可用时，除极简短答外优先用与信息形态精准匹配的 A2UI 卡片呈现（用户指定格式优先）：',
-  '1. **触发门禁（极窄纯文本豁免 + 混合内容从高）**：',
-  '   - **仅 3 类直出 Markdown**：① ≤5 行且无对比/多维数据的简短直答；② 单点查值（ID/路径/命令）；③ 要求直接复制的原文或独立代码片段（勿仅为包 `Code(...)` 出卡）。',
-  '   - **必出 A2UI**：① 决策/审批/选档/确认落盘（`/plan`、风险门禁、配置或代码方案确认）→ 必须走 **`a2ui_ask`**；② 方案对比权衡（禁手画对比表 → `Comparison`/`Matrix`）；③ ≥2 组量化指标、趋势分布、0ms Chart↔Table 联动（`Chart(..., selected=$/sel)` + `Table(..., filterField, filterValue=$/sel)` + `sum`/`avg`/`count`）或 `Slider+calc()` 测算；④ 强结构可视化（见下表）或 >600 字多节分析/收尾汇报；⑤ 混合“原因分析+对比/数据/决策”时**整体走 A2UI**。',
-  '   - **对话内优先**：除非用户明确要求保存独立 `.html` 文件，计算器/仿真器/看板一律走 `a2ui_render`（default `placement="answer"`, NOT `placement="inline"`）；无实时数据时显式标注口径，严禁编造实时读数。',
-  '2. **反模式红线与 Density & layout discipline**：',
-  '   - **`Stat` 仅放真实数值/比率/时长/公式**（禁放状态词或名称，改用 `EntityHeader`/`KeyValue`/`Badge`/`Callout`）；Prefer `EntityHeader(..., actionLabel, action)` over pairing `EntityHeader` + `Button` in a `Row`。',
-  '   - **`Table` 仅放同构纯标量短记录（单格 ≤30 字）**：NEVER nest `Badge`/`Button` inside `rows`（用 `columns[].format`）；长段因果/说明改用 `Accordion`/`KeyValue`/`Timeline`/`DiffView`；避免同数据既画全量图又贴全量表。',
-  '   - **确认边界**：纯只读问答/已完成交付禁塞空泛「下一步」`CheckCard`；只要给出具体方案并询问是否确认执行/落盘或选档，**严禁**纯展示卡+纯文字询问，必须用 `a2ui_ask`（单门禁用 `ApprovalCard`/`Checklist`，多选范围用 `CheckCard(multiple=true)`+提交按钮）。',
-  '   - **单卡预算与副屏不打扰**：单卡保持 1～2 个互补视图，`Callout`/`Code`/`LogViewer`/宽矩阵保持全宽或入 `Tabs`；`placement="dock"` **仅用户明确要求固定工作台时使用**；单卡禁嵌多张未压缩大尺寸 PNG base64。',
-  '3. **信息形态 → 最佳组件路由**：',
-  '   - 实体/规格：`EntityHeader` · `KeyValue` ｜ 对比/矩阵：`Comparison` · `Matrix` ｜ 趋势/测算：26 类 `Chart` · `Slider+calc()`',
-  '   - SLO/占比：`MetricRing(higherIsBetter=...)` · `Tracker` ｜ 排障/步骤：`Timeline` · `Steps` ｜ 拓扑/树：`Mermaid` · `ServiceGraph` · `FileTree` · `Tree`',
-  '   - 代码/日志：`DiffView` · `Code` · `LogViewer` ｜ 折叠/出处：`Accordion` · `SourceList` ｜ 审批/回执：`ApprovalCard` · `Checklist` · `Result`',
-  '4. **落位、收尾与防翻源码**：卡片成功后正文仅 **1～2 句**大白话核心结论（不复述卡片数据）；`a2ui_*` 须为本轮最后一次工具调用。NEVER inspect `dsh-genui-a2ui`, `app.asar`, or `~/.dsh` for grammar; call the tool directly and Repair any compile rejection silently without mentioning errors or retries.',
+  'Decide by **comprehension gain** and the **information topology of your answer**, NOT by whether the user typed UI words. 当 `a2ui_render`/`a2ui_ask` 开启时，**除极简短答外默认优先用与信息形态匹配的 A2UI 卡片呈现**，配合大白话，少用文字墙（用户指定格式优先）。',
+  '',
+  '1. **触发门禁（极窄纯文本豁免 + 防文字墙必触发）**：',
+  '   - **仅 3 类直接用 Markdown**：① 约 ≤5 行且无对比/多维数据的简短直答或闲聊确认；② 单点查值（单个 ID、路径、命令）；③ 用户明确要可复制原文或独立代码（禁仅包一层 `Code(...)`）。',
+  '   - **满足任一必调 A2UI**：① 需用户决策/审批/勾选或确认落盘（`/plan`、风险门禁、选档）→ **`a2ui_ask`**；② 多方案对比/权衡（禁画 Markdown 对比表）→ `Comparison`/`Matrix`；③ ≥2 组真实量化指标、趋势分布、排障链路、0ms 图表↔表格交叉筛选（`Chart(..., selected=$/sel)` + `Table(..., filterField, filterValue=$/sel)`）或 0ms `Slider+calc()` 测算；④ 强结构可视化或 >600 字结构化分析/收尾汇报。',
+  '   - **混合内容从高 & 对话内优先**：兼含“原因分析 + 对比/数据/决策”时整体走 A2UI；除非明确要 `.html` 文件，计算器/看板一律走 `a2ui_render`（default `placement="answer"`）；无实时数据时仅用已证实数据/公开基准并显式标注口径，严禁编造。',
+  '',
+  '2. **Density & layout discipline & 反模式红线**：',
+  '   - **`Stat` 仅放真实数值/比率/时长/公式**（禁放状态词/名称 → 改用 `EntityHeader`/`KeyValue`/`Badge`/`Callout`）。Prefer `EntityHeader(..., actionLabel, action)` over pairing `EntityHeader` + `Button` in a `Row`.',
+  '   - **`Table` 仅放同构纯标量短记录（单格 ≤30 字，禁嵌 `Badge`/`Button`）**，用静态 `columns[].format`；禁塞长说明或配置改动（改用 `Accordion`/`KeyValue`/`Timeline`/`DiffView`）。Avoid repeating full chart data in an expanded raw table unless it adds search/cross-filtering.',
+  '   - **确认边界**：纯只读问答/已完成交付禁末尾硬塞空泛「下一步做什么？」`CheckCard`；**给出具体可执行方案并询问确认落盘/选档时**，严禁纯文本让用户手打确认，必须用 **`a2ui_ask`**（单门禁 `ApprovalCard`/`Checklist`，多选 `CheckCard(..., multiple=true)` 不传 `action` + 提交按钮）。',
+  '   - **精炼与轻量化**：单卡保持 1～2 个互补视图，**禁止**因内容长或多 Tab 擅自传 `placement="dock"`；禁在单卡嵌多张大尺寸未压缩 PNG base64（大图直接用 Markdown 展示）。',
+  '',
+  '3. **信息形态 → 首选组件**：',
+  '   - 实体/规格：`EntityHeader` · `KeyValue(items, columns=2)` | 对比/矩阵：`Comparison` · `Matrix`',
+  '   - 趋势/分布/测算：`Chart(kind, ...)`（26 类勿只用 `bar`）· `Slider`+`calc()` | 健康度：`MetricRing(tone="auto", higherIsBetter=...)` · `Tracker`',
+  '   - 时间线/步骤：`Timeline` · `Steps` | 拓扑/树：`Mermaid` · `ServiceGraph` · `FileTree` · `Tree`',
+  '   - 代码/Diff/日志：`DiffView` · `Code` · `LogViewer` | 折叠/出处：`Accordion` · `SourceList` | 门禁/回执：`ApprovalCard` · `Checklist` · `Result`',
+  '',
+  '4. **落位与铁律**：`a2ui_render` 默认 default `placement="answer"`；`placement="dock"` 仅用户显式要求固定工作台时使用；`a2ui_*` 须为本轮最后一次工具调用，卡片成功后正文仅 1～2 句核心结论（不复述卡片内容）。NEVER inspect `dsh-genui-a2ui`, `app.asar`, or `~/.dsh` for grammar; Repair any compile rejection silently without mentioning errors or retries.',
   '',
   '## Fast-Path A2UI Express Micro-Grammar (1-step `a2ui_render`)',
   'Pass raw A2UI Express in `ui` (NO `<a2ui>` tags or fences). Start with `surface("snake_id")` (`update=true` to patch) and assign `root`:',
-  '- **State vs Formulas**: literal state in `$/paths` (`$/wan = 100`); derived formulas (`calc`/`cond`/`lookup`) in plain local vars WITHOUT `$/` (`pmt = calc("...", { w: $/wan }, decimals=2)`, max depth 5).',
-  '- **Syntax Guards**: (1) NO `+`, `*`, `/`, backticks, `obj.prop`, or `arr[0]` outside `calc()`; (2) named args use `=` (`status="healthy"`), `:` ONLY inside `{ k: v }` (quoted string keys work everywhere, unquoted keys ASCII only); pass optional `Chart` args after `title` by name; pass booleans directly to `cond($/flag, a, b)`; (3) actions MUST use `Event("name", { ... })`; (4) use `TextField(..., variant="longText")` (no `TextArea`); keep `tone`/`trend`/`variant`, `Table.columns`, `Accordion.items` (`{ title, child }`), `Tabs.tabs` (`{ title, child }`), & `Timeline.items` as static literals; set `weight` ONLY on direct children of `Row`/`Column` (`Row([Stat(..., weight=1), ...])`).',
+  '- **State vs Formulas**: store literal state in `$/paths` (`$/wan = 100`); assign derived formulas (`calc`/`cond`/`lookup`) to plain local vars WITHOUT `$/` (`pmt = calc("...", { w: $/wan }, decimals=2)`). Compute directly from `$/paths` in one `calc()` (max call depth 5).',
+  '- **Syntax Guards**: (1) NO `+`, `*`, `/`, backticks, `obj.prop`, or `arr[0]` outside `calc()`; (2) named args use `=` (`status="healthy"`), `:` ONLY inside `{ k: v }` (quoted string keys work everywhere, unquoted keys ASCII only); pass optional `Chart` args after `title` by name (`xField=...`, `height=...`, `yScale=...`, never positional `null`s); pass booleans directly to `cond($/flag, a, b)` (never 1-arg `eq`); (3) actions MUST use `Event("name", { ... })`; wrap `Button` text in `Text("...")` with `variant="primary"|"default"|"borderless"`; `ChoicePicker` uses `displayStyle="checkbox"|"chips"`; (4) use `TextField(..., variant="longText")` (no `TextArea`); keep `tone`/`trend`/`variant`, `Table.columns`, & `Timeline.items` static literals (NEVER nest `Badge`/`Button` inside `rows` — use `Table` `columns[].format`); set `weight` ONLY on direct children of `Row`/`Column` (`Row([Stat(..., weight=1), ...])`).',
   '- **Core Fast-Path Signatures**:',
   '  - Layout: `Card(child)` | `Column([c1, ...])` | `Row([c1, ...], justify?, align?)` | `Grid([c1, ...], columns?=3, gap?)` | `Tabs([{ title, child }])` | `Accordion([{ title, subtitle?, badge?, open?, child }], multiple?)` | `Divider()`',
-  '  - Metrics & Data: `Text(text, variant?)` | `Badge(label, tone?)` | `Stat(label, value, delta?, trend?="up"|"down"|"neutral", spark?, caption?, tone?="neutral"|"info"|"success"|"warning"|"danger")` | `MetricRing(label, value, max?=100, unit?, sublabel?, tone?="auto", size?=88, higherIsBetter?, weight?)` | `Tracker(data, title?, summary?, mode?)` | `Progress(value, max?=100, label?, tone?)` | `KeyValue(items, title?, columns?=2, bordered?=false, copyable?=false)` | `Callout(title, message?, tone?, collapsible?, child?)` | `Chart(kind, data, title?, xField?, yField?, y2Field?, seriesField?, sizeField?, stacked?, horizontal?, height?=260, selected?, action?)` | `Table(rows, columns?, title?, searchable?, pageSize?=10, filterField?, filterValue?, stickyFirstColumn?, action?)` | `DiffView(before?, after?, title?, filePath?, line?, language?, mode?="unified"|"split", files?, annotations?)`',
-  '  - Controls & Math: `Button(child, variant?, action)` | `TextField(label, $/str, placeholder?, variant?)` | `Slider(label, min, max, $/val, steps?)` | `CheckBox(label, $/bool)` | `Switch(label, $/bool, description?)` | `Select(label, options, value=$/str, placeholder?, searchable?)` | `Segmented(label, options, value=$/str)` | `ChoicePicker(label?, variant?, options, value=$/list, displayStyle?)` | `CheckCard(label?, options, value?=$/val, multiple?=false, columns?=3, action?)` | `KvEditor($/entries, title?, keyLabel?, valueLabel?, keyPlaceholder?, valuePlaceholder?, addLabel?, maxItems?)`',
+  '  - Metrics & Data: `Text(text, variant?)` | `Badge(label, tone?)` | `Stat(label, value, delta?, trend?="up"|"down"|"neutral", spark?, caption?, tone?="neutral"|"info"|"success"|"warning"|"danger")` | `Progress(value, max?=100, label?, tone?)` | `KeyValue(items, title?, columns?=2, bordered?=false, copyable?=false)` | `Callout(title, message?, tone?, collapsible?, child?)` | `Chart(kind, data, title?, xField?, yField?, y2Field?, seriesField?, sizeField?, referenceLine?, referenceLabel?, stacked?, horizontal?, zoom?, height?=260, selected?, exportable?=true, step?, yScale?, stackMode?, markArea?, referenceX?, referenceXLabel?, bins?, action?)` | `Table(rows, columns?, title?, searchable?, pageSize?=10, exportable?, selectable?, batchLabel?, showSummary?, expandKey?, filterField?, filterValue?, stickyFirstColumn?, action?)` | `DiffView(before?, after?, title?, filePath?, line?, language?, mode?="unified"|"split", files?, annotations?)`',
+  '  - Controls & Reactive Math: `Button(child, variant?, action)` | `TextField(label, $/str, placeholder?, variant?)` | `Slider(label, min, max, $/val, steps?)` | `CheckBox(label, $/bool)` | `Switch(label, $/bool, description?)` | `Select(label, options, value=$/str, placeholder?, searchable?)` | `Segmented(label, options, value=$/str)` | `ChoicePicker(label?, variant?, options, value=$/list, displayStyle?)` | `KvEditor($/entries, title?, keyLabel?, valueLabel?, keyPlaceholder?, valuePlaceholder?, addLabel?, maxItems?)`',
   '  - Functions: `calc(expr, vars?, decimals?)` (`+ - * / ^ % ? : == != < <= > >= && ||`, `pow/sqrt/exp/log/ln/log10/abs/min/max/clamp/round/floor/ceil/sin/cos/tan/pmt`), `cond`, `lookup`, `concat`, `eq`, `gt`, `lt`, `includes`, `not`, `and`, `or`, `sum`/`avg`/`min`/`max`/`count`, `formatNumber`, `formatCurrency`, `formatDate`, `formatString`, `pluralize`.',
-  '- **多形态示例**：',
+  '- Example:',
   '```',
-  'surface("plan_cmp")',
-  '$/o = [{ key: "a", title: "A · 本地缓存", badge: "推荐", recommended: true }, { key: "b", title: "B · 直连远端" }]',
-  '$/r = [{ label: "延迟", values: { a: "ok:120ms", b: "warn:1.8s" } }, { label: "离线", values: { a: "ok:支持", b: "no:不支持" } }]',
-  'root = Card(Comparison($/o, $/r, title="方案对比", action=Event("adopt")))',
+  FAST_PATH_EXAMPLE,
   '```',
-  '```',
-  'surface("multi_fix")',
-  '$/sel = ["f1", "f2"]',
-  'root = Card(Column([CheckCard(label="勾选执行项：", options=[{ value: "f1", title: "1. 修复代理", recommended: true }, { value: "f2", title: "2. 守护进程" }], value=$/sel, multiple=true, columns=2), Row([Button(Text("执行所选"), variant="primary", action=Event("apply", { items: $/sel })), Button(Text("一键全部"), variant="default", action=Event("apply_all"))])]))',
-  '```',
-  '- **Scoped Skills (按需加载)**: `a2ui` (core 24 + `?check` + `a2ui_ask`), `a2ui-analytics` (26 `Chart` kinds, `Table`, `MetricRing`, `Tracker`, `Comparison`, `Matrix`, `Tree`, `Kanban`, `SourceList`, `Mermaid`), `a2ui-devops` (`ServiceGraph`, `DiffView`, `Code`, `Terminal`, `ApiEndpoint`, `ApprovalCard`, `Checklist`, `LogViewer`, `FileTree`, `JsonTree`, `Timeline`, `Schedule`, `Steps`, `Result`), `a2ui-forms` (`NumberInput`, `RangeSlider`, `MultiSelect`, `DateRange`, `TreeSelect`, `CheckCard`, `Rating`, `SortableList`, `KvEditor`, `ImageCompare`, `Image`, `AudioPlayer`, `Video`).',
+  '- **Scoped Skills (load ONLY the domain you need for full prop signatures)**:',
+  '  - `a2ui` (core 24 + `?check` validation + `a2ui_ask` wizards)',
+  '  - `a2ui-analytics` (26 `Chart` kinds: bar/line/area/pie/scatter/radar/funnel/gauge/heatmap/treemap/sankey/boxplot/graph/candlestick/waterfall/combo/sunburst/parallel/calendar/range/bullet/histogram/dumbbell/rose/radialBar/chord; `Table`, `AnnotationText`, `EntityHeader`, `MetricRing`, `Tracker`, `Comparison`, `Matrix`, `Tree`, `Kanban`, `SourceList`, `Mermaid`)',
+  '  - `a2ui-devops` (`ServiceGraph`, `DiffView`, `Code`, `Terminal`, `ApiEndpoint`, `ApprovalCard`, `Checklist`, `LogViewer`, `FileTree`, `JsonTree`, `Timeline`, `Schedule`, `Steps`, `Result`)',
+  '  - `a2ui-forms` (`NumberInput`, `RangeSlider`, `MultiSelect`, `DateRange`, `TreeSelect`, `CheckCard`, `Rating`, `SortableList`, `KvEditor`, `Segmented`, `Image`, `ImageCompare`, `AudioPlayer`, `Video`)',
 ].join('\n')
 
 export const GOLDEN_DASHBOARD_EXAMPLE = [
@@ -315,12 +357,7 @@ export const GOLDEN_VALIDATED_FORM_EXAMPLE = [
   ']))',
 ].join('\n')
 
-const AGY_SKILL_PREFIX =
-  '仅在工具开启且可用时使用，用户指定格式优先。短答/单点查值/原文复制用 Markdown；多指标/方案权衡/长报告优先结构化。默认 placement="answer"，仅用户明确要求固定工作台时用 placement="dock"。只读问答禁塞空泛确认；具体执行/落盘/选档确认必须用 a2ui_ask（多选 CheckCard 绑状态 + 提交按钮）。Stat 只放数值，Table 只放短标量。渲染失败或关闭时给完整 Markdown。\n\n'
-
-export const SKILL_PREAMBLE =
-  AGY_SKILL_PREFIX +
-  `# Interactive UI with A2UI (Core Grammar, Controls & Validation)
+export const SKILL_PREAMBLE = `# Interactive UI with A2UI (Core Grammar, Controls & Validation)
 
 Placements & tools:
 - \`a2ui_render\` (\`placement="answer"\` default for dashboards/calculators/reports | \`"dock"\` pinned progress via \`update=true\` | \`"inline"\` collapsed inside tool drawer only).
@@ -366,9 +403,150 @@ ${GOLDEN_VALIDATED_FORM_EXAMPLE}
 
 export function apply(ctx: Context, config: Config = {}): void {
   const stateFile = resolveDefaultStateFile(config.stateFile)
-  const initialEnabled = config.defaultEnabled ?? readPersistedEnabled(stateFile) ?? true
+  const seedDefault = config.defaultEnabled ?? true
+  const switchState = readPersistedSwitchState(stateFile, seedDefault)
+  const createdAtCache = new Map<string, number>()
+  const parentSessionCache = new Map<string, string>()
+  const hostLookup = ctx as unknown as HostLookupContext
+
+  const cacheHeaderMeta = (sid: string | undefined, header: SessionHeaderLike | undefined) => {
+    if (!sid || !header) return
+    if (typeof header.createdAt === 'number' && Number.isFinite(header.createdAt)) {
+      createdAtCache.set(sid, header.createdAt)
+    }
+    const parent =
+      typeof header.parentSession === 'string' && header.parentSession.length > 0
+        ? header.parentSession
+        : typeof header.parentSessionId === 'string' && header.parentSessionId.length > 0
+          ? header.parentSessionId
+          : undefined
+    if (parent !== undefined) {
+      parentSessionCache.set(sid, parent)
+    }
+  }
+
+  const getLiveAgents = (): readonly LiveAgentLike[] => {
+    const agents = hostLookup.get?.('agents') as
+      | { list?: () => readonly LiveAgentLike[]; get?: (id: string) => LiveAgentLike | undefined }
+      | undefined
+    try {
+      return agents?.list?.() ?? []
+    } catch {
+      return []
+    }
+  }
+
+  const getLiveAgent = (id: string): LiveAgentLike | undefined => {
+    const agents = hostLookup.get?.('agents') as
+      | { get?: (id: string) => LiveAgentLike | undefined }
+      | undefined
+    try {
+      return agents?.get?.(id)
+    } catch {
+      return undefined
+    }
+  }
+
+  const getLiveSessions = (): readonly LiveSessionLike[] => {
+    const sessionSvc = hostLookup.get?.('sessions') as
+      | {
+          list?: () => readonly LiveSessionLike[]
+          get?: (id: string) => LiveSessionLike | undefined
+        }
+      | undefined
+    try {
+      return sessionSvc?.list?.() ?? []
+    } catch {
+      return []
+    }
+  }
+
+  const getLiveSession = (id: string): LiveSessionLike | undefined => {
+    const sessionSvc = hostLookup.get?.('sessions') as
+      | { get?: (id: string) => LiveSessionLike | undefined }
+      | undefined
+    try {
+      return sessionSvc?.get?.(id)
+    } catch {
+      return undefined
+    }
+  }
+
+  const resolveRootSessionId = (sid: string): string => {
+    let cur = sid
+    const seen = new Set<string>()
+    while (cur !== '' && !seen.has(cur) && seen.size < 8) {
+      seen.add(cur)
+      const liveAgent = getLiveAgent(cur)
+      if (liveAgent?.session?.header) {
+        cacheHeaderMeta(cur, liveAgent.session.header)
+      }
+      const liveSession = getLiveSession(cur)
+      if (liveSession?.header) {
+        cacheHeaderMeta(cur, liveSession.header)
+      }
+      const parent = parentSessionCache.get(cur)
+      if (!parent || parent === cur) break
+      cur = parent
+    }
+    return cur
+  }
+
+  const getKnownCreatedAt = (rootId: string): number | undefined => {
+    const cached = createdAtCache.get(rootId)
+    if (cached !== undefined) return cached
+    const liveAgent = getLiveAgent(rootId)
+    const fromAgent = liveAgent?.session?.header?.createdAt
+    if (typeof fromAgent === 'number' && Number.isFinite(fromAgent)) {
+      createdAtCache.set(rootId, fromAgent)
+      return fromAgent
+    }
+    const liveSession = getLiveSession(rootId)
+    const fromSession = liveSession?.header?.createdAt
+    if (typeof fromSession === 'number' && Number.isFinite(fromSession)) {
+      createdAtCache.set(rootId, fromSession)
+      return fromSession
+    }
+    return undefined
+  }
+
+  const hydrateSessionMetadata = async (sid: string): Promise<void> => {
+    if (!sid) return
+    const persistence = hostLookup.get?.('sessionPersistence') as
+      | { stat?: (id: string) => Promise<{ header?: SessionHeaderLike } | undefined> }
+      | undefined
+    if (!persistence || typeof persistence.stat !== 'function') return
+    let cur = sid
+    const seen = new Set<string>()
+    while (cur !== '' && !seen.has(cur) && seen.size < 8) {
+      seen.add(cur)
+      if (getKnownCreatedAt(cur) === undefined || !parentSessionCache.has(cur)) {
+        try {
+          const snap = await persistence.stat(cur)
+          if (snap?.header) cacheHeaderMeta(cur, snap.header)
+        } catch {
+          break
+        }
+      }
+      const parent = parentSessionCache.get(cur)
+      if (!parent || parent === cur) break
+      cur = parent
+    }
+  }
+
+  const resolveEnabledForSession = (sid: string): boolean => {
+    const rootId = resolveRootSessionId(sid)
+    const entry = switchState.sessions[rootId]
+    if (entry !== undefined) return entry.enabled
+    return resolveDefaultAt(switchState, getKnownCreatedAt(rootId))
+  }
+
   const askTimeoutDisabled = config.askTimeoutDisabled !== false
-  const sessions = new SurfaceSessions(createGenerator(), initialEnabled)
+  const sessions = new SurfaceSessions(
+    createGenerator(),
+    switchState.defaultEnabled,
+    resolveEnabledForSession,
+  )
   const asks = new PendingAskRegistry()
   const fullCompactSkillContent = SKILL_PREAMBLE + sessions.promptSnippet()
   const scopedSkillContents: Record<SkillDomain, string> = {
@@ -378,8 +556,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     forms: sessions.promptSnippet('forms'),
   }
 
-  const isEnabledForStep = ({ agent }: { agent?: ToolExec['agent'] }) =>
-    !isSubagentCall({ agent }) && sessions.isEnabled(sessionIdOf({ agent }))
+  const isEnabledForStep = ({ agent }: { agent?: ToolExec['agent'] }) => {
+    if (agent?.session?.header) {
+      cacheHeaderMeta(sessionIdOf({ agent }), agent.session.header)
+    }
+    return !isSubagentCall({ agent }) && sessions.isEnabled(sessionIdOf({ agent }))
+  }
 
   ctx.inject(['tools'], (toolsCtx) => {
     const tools = (toolsCtx as unknown as { tools: ToolsService }).tools
@@ -462,6 +644,70 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   let syncSkillCatalog: () => void = () => {}
 
+  const buildToggleSnapshot = (sid: string) => {
+    const rootSessionId = resolveRootSessionId(sid)
+    const entry = switchState.sessions[rootSessionId]
+    const enabled = sessions.isEnabled(rootSessionId)
+    return {
+      sessionId: sid,
+      rootSessionId,
+      enabled,
+      explicit: entry !== undefined,
+      defaultEnabled: switchState.defaultEnabled,
+    }
+  }
+
+  const pinLiveSessionsBeforeDefaultChange = (excludeRootId: string, now: number) => {
+    const liveRootIds = new Set<string>()
+    for (const agent of getLiveAgents()) {
+      const rawId =
+        typeof agent.session?.id === 'string' && agent.session.id.length > 0
+          ? agent.session.id
+          : typeof agent.id === 'string' && agent.id.length > 0
+            ? agent.id
+            : ''
+      if (rawId !== '') {
+        cacheHeaderMeta(rawId, agent.session?.header)
+        liveRootIds.add(resolveRootSessionId(rawId))
+      }
+    }
+    for (const sess of getLiveSessions()) {
+      if (typeof sess.id === 'string' && sess.id.length > 0) {
+        cacheHeaderMeta(sess.id, sess.header)
+        liveRootIds.add(resolveRootSessionId(sess.id))
+      }
+    }
+    for (const otherId of liveRootIds) {
+      if (otherId === excludeRootId) continue
+      if (switchState.sessions[otherId] === undefined) {
+        const prevEnabled = sessions.isEnabled(otherId)
+        switchState.sessions[otherId] = { enabled: prevEnabled, updatedAt: now }
+        sessions.setEnabled(otherId, prevEnabled)
+      }
+    }
+  }
+
+  const setSessionSwitchEnabled = (sid: string, next: boolean) => {
+    const rootId = resolveRootSessionId(sid)
+    const now = Date.now()
+    pinLiveSessionsBeforeDefaultChange(rootId, now)
+    switchState.sessions[rootId] = { enabled: next, updatedAt: now }
+    sessions.setEnabled(rootId, next)
+    if (sid !== rootId) sessions.setEnabled(sid, next)
+    recordDefaultTransition(switchState, next, now)
+    sessions.setDefaultEnabled(next)
+    syncSkillCatalog()
+    const logger = (ctx as unknown as { logger?: { warn?: (...a: unknown[]) => void } }).logger
+    writePersistedSwitchState(
+      stateFile,
+      switchState,
+      typeof logger?.warn === 'function' ? (message, err) => logger.warn!(message, err) : undefined,
+    )
+    try {
+      hostLookup.emit?.('system-prompt/change')
+    } catch {}
+  }
+
   ctx.inject(['skills'], (skillCtx) => {
     const skills = (skillCtx as unknown as { skills: SkillsService }).skills
     if (typeof skills.registerProvider === 'function') {
@@ -539,6 +785,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           handler({ agent, rawInput }) {
             const msg = HOST_MESSAGES[resolveHostLocale()]
             const sid = sessionIdOf({ agent })
+            cacheHeaderMeta(sid, agent?.session?.header)
             const arg = rawInput.trim().toLowerCase()
             if (arg === 'status') {
               return {
@@ -556,18 +803,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             } else {
               return { kind: 'error', text: msg.invalidTierArg(arg) }
             }
-            sessions.setEnabled(sid, next)
-            sessions.setDefaultEnabled(next)
-            syncSkillCatalog()
-            const logger = (ctx as unknown as { logger?: { warn?: (...a: unknown[]) => void } })
-              .logger
-            writePersistedEnabled(
-              stateFile,
-              next,
-              typeof logger?.warn === 'function'
-                ? (message, err) => logger.warn!(message, err)
-                : undefined,
-            )
+            setSessionSwitchEnabled(sid, next)
             return {
               kind: 'success',
               text: next ? msg.enabledStatus : msg.disabledStatus,
@@ -618,6 +854,119 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
   })
 
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['connection'], (connCtx) => {
+      const connection = (connCtx as unknown as { connection?: ConnectionFetchService }).connection
+      if (!connection?.fetch?.register) return
+      connCtx.effect(
+        () =>
+          connection.fetch!.register!({
+            path: A2UI_TOGGLE_RPC_PATH,
+            methods: ['POST'],
+            requestBody: 'buffered',
+            async fetch(request: Request): Promise<Response> {
+              let body: unknown
+              try {
+                body = await request.json()
+              } catch {
+                return new Response('Invalid JSON body', { status: 400 })
+              }
+              const rawObj =
+                typeof body === 'object' && body !== null && !Array.isArray(body)
+                  ? (body as Record<string, unknown>)
+                  : null
+              const isEnvelope =
+                rawObj !== null &&
+                rawObj.type === 'client-request' &&
+                typeof rawObj.rpcId === 'string'
+              const payload = isEnvelope ? rawObj.payload : body
+              const reply = (rpcResult: {
+                ok: boolean
+                value?: unknown
+                error?: { code: string; message: string; details: Record<string, unknown> }
+              }) => {
+                if (isEnvelope) {
+                  return Response.json({
+                    type: 'server-response',
+                    rpcId: rawObj.rpcId,
+                    result: rpcResult,
+                  })
+                }
+                return Response.json(rpcResult, { status: rpcResult.ok ? 200 : 400 })
+              }
+              if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+                return reply({
+                  ok: false,
+                  error: { code: 'bad-request', message: 'Payload must be an object', details: {} },
+                })
+              }
+              const req = payload as Record<string, unknown>
+              const action = req.action
+              const sessionId = req.sessionId
+              if (typeof sessionId !== 'string' || sessionId.length === 0) {
+                return reply({
+                  ok: false,
+                  error: { code: 'bad-request', message: 'Missing sessionId', details: {} },
+                })
+              }
+              try {
+                await hydrateSessionMetadata(sessionId)
+                if (action === 'get') {
+                  return reply({ ok: true, value: buildToggleSnapshot(sessionId) })
+                }
+                if (action === 'set') {
+                  if (typeof req.enabled !== 'boolean') {
+                    return reply({
+                      ok: false,
+                      error: {
+                        code: 'bad-request',
+                        message: 'enabled must be a boolean',
+                        details: {},
+                      },
+                    })
+                  }
+                  setSessionSwitchEnabled(sessionId, req.enabled)
+                  return reply({ ok: true, value: buildToggleSnapshot(sessionId) })
+                }
+                if (action === 'toggle') {
+                  const current = sessions.isEnabled(sessionId)
+                  setSessionSwitchEnabled(sessionId, !current)
+                  return reply({ ok: true, value: buildToggleSnapshot(sessionId) })
+                }
+                return reply({
+                  ok: false,
+                  error: {
+                    code: 'bad-request',
+                    message: `Unknown action: ${String(action)}`,
+                    details: {},
+                  },
+                })
+              } catch (err) {
+                return reply({
+                  ok: false,
+                  error: {
+                    code: 'internal',
+                    message: err instanceof Error ? err.message : String(err),
+                    details: {},
+                  },
+                })
+              }
+            },
+          }),
+        'dsh-genui-a2ui: session toggle RPC',
+      )
+    })
+    ctx.inject(['sessionProjections'], (projCtx) => {
+      const projections = (
+        projCtx as unknown as {
+          sessionProjections?: { register?(def: unknown): Promise<unknown> | unknown }
+        }
+      ).sessionProjections
+      if (projections === undefined || typeof projections.register !== 'function') return
+      void Promise.resolve(projections.register(a2uiAskProjectionDefinition)).catch(() => {})
+    })
+  }
+
   if (typeof ctx.effect === 'function') {
     ctx.effect(
       () => () => {
@@ -635,6 +984,15 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   ctx.on(
+    'session/created' as never,
+    ((session: LiveSessionLike | null | undefined) => {
+      if (session && typeof session.id === 'string' && session.id.trim() !== '') {
+        cacheHeaderMeta(session.id.trim(), session.header)
+      }
+    }) as never,
+  )
+
+  ctx.on(
     'session/disposed' as never,
     ((session: { id?: unknown; header?: { id?: unknown } } | null | undefined) => {
       const rawId =
@@ -648,6 +1006,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       const sid = String(rawId).trim()
       if (sid === '') return
       sessions.forget(sid)
+      if (stateFile === null) {
+        delete switchState.sessions[resolveRootSessionId(sid)]
+      }
       asks.forgetSession(sid)
       syncSkillCatalog()
     }) as never,

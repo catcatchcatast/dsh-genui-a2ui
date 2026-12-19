@@ -288,6 +288,12 @@ function enrichCompilerError(err: unknown, cleanedUi?: string): never {
         'VALIDATION_ERROR',
       )
     }
+    if (/references non-existent component .* in field 'child'/i.test(err.message)) {
+      throw new A2uiError(
+        `${err.message} Tip: Component \`child\` fields expect a component node (e.g. \`Button(Text("Submit"), ...)\` or \`Card(Text("..."))\`), never a raw quoted string.`,
+        'VALIDATION_ERROR',
+      )
+    }
   }
   throw err
 }
@@ -401,10 +407,16 @@ export class SurfaceSessions {
   private readonly redactionBySession = new Map<string, Map<string, SurfaceRedactionRecord>>()
   private readonly generator: A2uiGenerator
   private defaultEnabled: boolean
+  private readonly resolveFallbackEnabled?: ((sessionId: string) => boolean) | undefined
 
-  constructor(generator: A2uiGenerator = createGenerator(DEFAULT_CATALOGS), initialEnabled = true) {
+  constructor(
+    generator: A2uiGenerator = createGenerator(DEFAULT_CATALOGS),
+    initialEnabled = true,
+    resolveFallbackEnabled?: (sessionId: string) => boolean,
+  ) {
     this.generator = generator
     this.defaultEnabled = initialEnabled
+    this.resolveFallbackEnabled = resolveFallbackEnabled
   }
 
   getDefaultEnabled(): boolean {
@@ -412,7 +424,12 @@ export class SurfaceSessions {
   }
 
   isEnabled(sessionId: string): boolean {
-    return this.enabledBySession.get(sessionId) ?? this.defaultEnabled
+    const explicit = this.enabledBySession.get(sessionId)
+    if (explicit !== undefined) return explicit
+    if (this.resolveFallbackEnabled !== undefined) {
+      return this.resolveFallbackEnabled(sessionId)
+    }
+    return this.defaultEnabled
   }
 
   setEnabled(sessionId: string, enabled: boolean): void {
@@ -425,6 +442,24 @@ export class SurfaceSessions {
 
   resetState(sessionId: string): void {
     this.states.delete(sessionId)
+  }
+
+  hasSurface(sessionId: string, surfaceId: string): boolean {
+    const state = this.states.get(sessionId)
+    if (!state) return false
+    return state.getSurface(surfaceId) !== undefined
+  }
+
+  deleteSurface(sessionId: string, surfaceId: string): boolean {
+    const state = this.states.get(sessionId)
+    this.redactionBySession.get(sessionId)?.delete(surfaceId)
+    if (!state || state.getSurface(surfaceId) === undefined) return false
+    try {
+      state.apply({ version: '1.0', deleteSurface: { surfaceId } } as AgentToRendererMessage)
+      return true
+    } catch {
+      return false
+    }
   }
 
   private recordRedactionMessages(

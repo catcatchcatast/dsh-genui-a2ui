@@ -341,26 +341,6 @@ export const DshImageCompareImpl = defineComponent<{
         <span className={`${css.imageCompareBadge} ${css.imageCompareBadgeRight}`}>
           {afterLabel}
         </span>
-        <button
-          type="button"
-          data-a2ui-compare-zoom="true"
-          style={{
-            position: 'absolute',
-            top: 8,
-            right: 8,
-            zIndex: 6,
-            background: '#162132db',
-            color: 'white',
-            border: 0,
-            borderRadius: 8,
-            padding: '6px 10px',
-            cursor: 'zoom-in',
-            pointerEvents: 'auto',
-          }}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          放大对比
-        </button>
         <div className={css.imageCompareDivider} style={{ left: `${pos}%` }} aria-hidden="true">
           <span className={css.imageCompareHandle}>⇄</span>
         </div>

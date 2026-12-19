@@ -122,27 +122,56 @@ export function mountAgyImages(root: HTMLElement | null): (() => void) | undefin
   }
 
   function onClick(e: MouseEvent): void {
-    const target = e.target as HTMLElement | null
-    if (e.defaultPrevented || !target) return
-    const compareBtn = target.closest('[data-a2ui-compare-zoom="true"]')
-    if (compareBtn) {
-      const card = compareBtn.closest(compareSelector)
-      if (card) {
-        e.stopPropagation()
-        show([...card.querySelectorAll('img')])
-      }
+    const img = e.target as HTMLElement | null
+    if (
+      e.defaultPrevented ||
+      !img ||
+      img.tagName !== 'IMG' ||
+      img.closest(`${skipSelector},${compareSelector}`)
+    ) {
       return
     }
-    if (target.tagName !== 'IMG' || target.closest(`${skipSelector},${compareSelector}`)) {
-      return
-    }
-    show([target as HTMLImageElement])
+    show([img as HTMLImageElement])
   }
 
   root.addEventListener('click', onClick)
 
+  function decorate(card: Element): void {
+    if (card.closest(skipSelector) || card.querySelector('[data-a2ui-compare-zoom]')) return
+    const stage = card.querySelector('img')?.parentElement
+    if (!stage) return
+    const btn = make('button')
+    btn.type = 'button'
+    btn.dataset.a2uiCompareZoom = 'true'
+    btn.textContent = '放大对比'
+    btn.style.cssText =
+      'position:absolute;top:8px;right:8px;z-index:6;background:#162132db;color:white;border:0;border-radius:8px;padding:6px 10px;cursor:zoom-in;pointer-events:auto'
+    btn.onpointerdown = (e) => e.stopPropagation()
+    btn.onclick = (e) => {
+      e.stopPropagation()
+      show([...card.querySelectorAll('img')])
+    }
+    stage.append(btn)
+  }
+
+  root.querySelectorAll(compareSelector).forEach(decorate)
+
+  function onPointerOver(e: Event): void {
+    const target = e.target as Element | null
+    const card = target?.closest?.(compareSelector)
+    if (card) decorate(card)
+  }
+
+  root.addEventListener('pointerover', onPointerOver)
+  root.addEventListener('focusin', onPointerOver)
+
   return () => {
+    root.removeEventListener('pointerover', onPointerOver)
+    root.removeEventListener('focusin', onPointerOver)
     root.removeEventListener('click', onClick)
+    for (const btn of root.querySelectorAll('[data-a2ui-compare-zoom=true]')) {
+      btn.remove()
+    }
     close()
   }
 }

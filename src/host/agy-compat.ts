@@ -124,30 +124,44 @@ export function inspectCardQuality(
   return hints.length > 0 ? `\n[a2ui-hint] ${hints.join('; ')}.` : null
 }
 
+function extractDuplicateSurfaceId(message: string): string | null {
+  const m = /Surface\s+["']?([^\s"'.:,;]+)["']?\s+already exists/i.exec(message)
+  return m?.[1] ? m[1] : null
+}
+
+async function runWithDuplicateSurfaceRecovery<T>(
+  sessions: SurfaceSessions,
+  exec: ToolExec | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await run()
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/already exists/i.test(msg)) {
+      const sid = sessionIdOf(exec)
+      const dupId = extractDuplicateSurfaceId(msg)
+      const removed = dupId !== null && sessions.deleteSurface(sid, dupId)
+      if (!removed) {
+        sessions.resetState(sid)
+      }
+      sessions.clearCompileFailures(sid)
+      return await run()
+    }
+    throw err
+  }
+}
+
 async function runWithAgyRecovery<T>(
   sessions: SurfaceSessions,
   exec: ToolExec | undefined,
   args: unknown,
   origFn: (nextArgs: unknown, nextExec?: ToolExec) => Promise<T>,
-  normalizeArgs: boolean,
 ): Promise<T> {
   const rec = args && typeof args === 'object' ? (args as Record<string, unknown>) : undefined
-  const nextArgs =
-    normalizeArgs && rec && typeof rec.ui === 'string'
-      ? { ...rec, ui: normalizeAgyExpress(rec.ui) }
-      : args
-  try {
-    return await origFn(nextArgs, exec)
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    if (/already exists/i.test(msg)) {
-      const sid = sessionIdOf(exec)
-      sessions.resetState(sid)
-      sessions.clearCompileFailures(sid)
-      return await origFn(nextArgs, exec)
-    }
-    throw err
-  }
+  const normArgs =
+    rec && typeof rec.ui === 'string' ? { ...rec, ui: normalizeAgyExpress(rec.ui) } : args
+  return runWithDuplicateSurfaceRecovery(sessions, exec, () => origFn(normArgs, exec))
 }
 
 export function enhanceAgyAsk(
@@ -155,10 +169,12 @@ export function enhanceAgyAsk(
   asks: PendingAskRegistry,
   disableTimeout = true,
 ) {
-  const tool = createAskTool(sessions, asks, disableTimeout, normalizeAgyExpress)
+  const tool = createAskTool(sessions, asks, disableTimeout, {
+    normalizeUi: normalizeAgyExpress,
+  })
   const origExecute = tool.execute
   tool.execute = async function (args: unknown, exec?: ToolExec) {
-    return runWithAgyRecovery(sessions, exec, args, (a, x) => origExecute.call(this, a, x), false)
+    return runWithDuplicateSurfaceRecovery(sessions, exec, () => origExecute.call(this, args, exec))
   }
   return tool
 }
@@ -170,12 +186,8 @@ export function migrateAgyRender(sessions: SurfaceSessions) {
   tool.execute = async function (args: unknown, exec?: ToolExec): Promise<RenderValue> {
     const rec = args && typeof args === 'object' ? (args as Record<string, unknown>) : undefined
     if (typeof rec?.ui !== 'string' || !rec.ui.startsWith('restore-agy:')) {
-      const res = await runWithAgyRecovery(
-        sessions,
-        exec,
-        args,
-        (a, x) => origExecute.call(this, a, x),
-        true,
+      const res = await runWithAgyRecovery(sessions, exec, args, (a, x) =>
+        origExecute.call(this, a, x),
       )
       const hint = inspectCardQuality(res?.messages, res?.placement)
       return hint ? { ...res, qualityHint: hint } : res

@@ -25,13 +25,25 @@ import {
 import {
   getA2uiEnabled,
   getDefaultA2uiEnabled,
+  pinKnownA2uiSessions,
   publishCommandNotice,
   setA2uiEnabled,
   setFallbackDefaultEnabled,
 } from './persistence.ts'
 import type { SurfaceActionCallback } from './runtime/SurfaceView.tsx'
 import { mountPluginCssSheets, unmountPluginCssSheets } from './style-lifecycle.ts'
+import { type ConnectionRpcLike, createHostSwitchSyncClient } from './shell/switch-sync.ts'
 import { A2uiTierControl } from './shell/TierControl.tsx'
+import {
+  createLiveChatStore,
+  type LiveChatExternalStore,
+  resolveChatStoreFromHost,
+} from './shell/live-chat-store.ts'
+import {
+  installPendingAskSync,
+  type SessionListSnapshotLike,
+  type UiSessionPendingLike,
+} from './shell/pending-ask-sync.ts'
 import { A2uiToolView, type ChatExternalStore } from './shell/ToolView.tsx'
 import { A2uiTurnTailView } from './shell/TurnTailView.tsx'
 import {
@@ -89,10 +101,15 @@ interface SessionBindingLike {
 interface SessionsService {
   binding?(sessionId: string): SessionBindingLike | undefined
   scope?(sessionId: string): { get?(name: string): unknown } | undefined
+  retainInfo?(sessionId: string):
+    | {
+        getSnapshot?(): unknown
+        subscribe?(listener: () => void): () => void
+      }
+    | undefined
   readonly list?: {
-    getSnapshot?():
-      | { readonly byId?: Record<string, { readonly cwd?: string | undefined }> }
-      | undefined
+    getSnapshot?(): SessionListSnapshotLike | undefined
+    subscribe?(listener: () => void): () => void
   }
 }
 
@@ -112,21 +129,6 @@ interface ClientHostContext {
   slots: SlotsService
   sessions: SessionsService
   uiConversation: UiConversationService
-}
-
-function resolveChatStore(
-  host: ClientHostContext,
-  sessionId: string | undefined,
-): ChatExternalStore | undefined {
-  if (sessionId === undefined || sessionId === '') return undefined
-  if (host.sessions.binding === undefined) return undefined
-  try {
-    const binding = host.sessions.binding(sessionId)
-    if (binding === undefined) return undefined
-    return host.uiConversation.binding(binding).target('chat')
-  } catch {
-    return undefined
-  }
 }
 
 function createActionSender(
@@ -217,9 +219,58 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
 
   const host = ctx as unknown as ClientHostContext
   const { slots, uiConversation } = host
+  const liveChatStores = new Map<string, LiveChatExternalStore>()
+  const getLiveChatStore = (sessionId: string | undefined): ChatExternalStore | undefined => {
+    if (sessionId === undefined || sessionId === '') return undefined
+    const existing = liveChatStores.get(sessionId)
+    if (existing !== undefined) return existing
+    const created = createLiveChatStore(host, sessionId, () => {
+      if (liveChatStores.get(sessionId) === created) {
+        liveChatStores.delete(sessionId)
+      }
+    })
+    liveChatStores.set(sessionId, created)
+    return created
+  }
+
+  ctx.effect(
+    () => () => {
+      for (const store of liveChatStores.values()) {
+        store.dispose()
+      }
+      liveChatStores.clear()
+    },
+    'dsh-genui-a2ui: live chat stores',
+  )
 
   let sidebarRightSvc: SidebarRightService | undefined
+  let connectionSvc: ConnectionRpcLike | undefined
+  const pinOtherKnownSessions = (excludeSessionId: string | undefined) => {
+    const byId = host.sessions.list?.getSnapshot?.()?.byId
+    if (!byId) return
+    const recentIds = Object.entries(byId)
+      .sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
+      .map(([id]) => id)
+    pinKnownA2uiSessions(recentIds, excludeSessionId)
+  }
+  const hostSwitchSync = createHostSwitchSyncClient(
+    () => connectionSvc,
+    (snap) => {
+      const snapshot = resolveChatStoreFromHost(host, snap.sessionId)?.getSnapshot()
+      const latestSeq = resolveLatestA2uiCommandState(snapshot)?.seq
+      setA2uiEnabled(snap.sessionId, snap.enabled, latestSeq, false)
+    },
+  )
   if (typeof (ctx as { inject?: unknown }).inject === 'function') {
+    ctx.inject(['connection'], (connCtx) => {
+      connectionSvc = (connCtx as unknown as { connection?: ConnectionRpcLike }).connection
+      connCtx.effect(
+        () => () => {
+          connectionSvc = undefined
+        },
+        'dsh-genui-a2ui: connection ref',
+      )
+    })
     ctx.inject(['sidebarRight'], (srCtx) => {
       sidebarRightSvc = (srCtx as unknown as { sidebarRight?: SidebarRightService }).sidebarRight
       srCtx.effect(
@@ -227,6 +278,24 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
           sidebarRightSvc = undefined
         },
         'dsh-genui-a2ui: sidebarRight ref',
+      )
+    })
+    ctx.inject(['uiSession'], (uiSessionCtx) => {
+      const uiSession = (uiSessionCtx as unknown as { uiSession?: UiSessionPendingLike }).uiSession
+      if (uiSession === undefined || typeof uiSession.registerPendingInteraction !== 'function') {
+        return
+      }
+      const publish = uiSession.registerPendingInteraction(() => -1)
+      uiSessionCtx.effect(
+        () =>
+          installPendingAskSync(
+            {
+              sessions: host.sessions,
+              resolveChatStore: (sessionId) => resolveChatStoreFromHost(host, sessionId),
+            },
+            publish,
+          ),
+        'dsh-genui-a2ui: pending ask sidebar indicator',
       )
     })
   }
@@ -281,7 +350,7 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
             key: RENDER_TOOL,
             inject: (sessionId: string) => ({
               sessionId,
-              chatStore: resolveChatStore(host, sessionId),
+              chatStore: getLiveChatStore(sessionId),
               sendAction: createActionSender(host, sessionId),
               openWorkspaceFile: createFileOpener(host, getSidebarRight, sessionId),
             }),
@@ -294,7 +363,7 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
             key: ASK_TOOL,
             inject: (sessionId: string) => ({
               sessionId,
-              chatStore: resolveChatStore(host, sessionId),
+              chatStore: getLiveChatStore(sessionId),
             }),
           },
           A2uiAskToolView,
@@ -313,7 +382,7 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
             order: 20,
             inject: (sessionId: string) => ({
               sessionId,
-              chatStore: resolveChatStore(host, sessionId),
+              chatStore: getLiveChatStore(sessionId),
               sendAction: createActionSender(host, sessionId),
               openWorkspaceFile: createFileOpener(host, getSidebarRight, sessionId),
             }),
@@ -334,7 +403,7 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
             order: 5,
             inject: (sessionId: string) => ({
               sessionId,
-              chatStore: resolveChatStore(host, sessionId),
+              chatStore: getLiveChatStore(sessionId),
               openWorkspaceFile: createFileOpener(host, getSidebarRight, sessionId),
               submitAskAnswer: (payload: AskAnswerInput) =>
                 executeSessionCommand(
@@ -353,7 +422,7 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
             order: 15,
             inject: (sessionId: string) => ({
               sessionId,
-              chatStore: resolveChatStore(host, sessionId),
+              chatStore: getLiveChatStore(sessionId),
               sendAction: createActionSender(host, sessionId),
               openWorkspaceFile: createFileOpener(host, getSidebarRight, sessionId),
             }),
@@ -366,6 +435,12 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
 
   if (typeof (ctx as { on?: unknown }).on === 'function') {
     ctx.on(
+      'connection/reset' as never,
+      (() => {
+        hostSwitchSync.reset()
+      }) as never,
+    )
+    ctx.on(
       'command/executed' as never,
       ((
         sessionId: string,
@@ -375,7 +450,7 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
         if (commandName !== TIER_COMMAND) return
         const text = typeof result?.text === 'string' ? result.text.trim() : ''
         if (text === '') return
-        const snapshot = resolveChatStore(host, sessionId)?.getSnapshot()
+        const snapshot = resolveChatStoreFromHost(host, sessionId)?.getSnapshot()
         if (result?.kind === 'success') {
           const parsedEnabled = parseA2uiEnabledFromStatusText(text)
           if (parsedEnabled !== null) {
@@ -383,6 +458,7 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
             const changed =
               parsedEnabled !== getA2uiEnabled(sessionId) ||
               parsedEnabled !== getDefaultA2uiEnabled()
+            if (changed) pinOtherKnownSessions(sessionId)
             setA2uiEnabled(sessionId, parsedEnabled, latestSeq, changed)
           }
         }
@@ -402,13 +478,18 @@ export function apply(ctx: Context, config: ClientConfig = {}): void {
             order: 50,
             inject: (sessionId: string) => ({
               sessionId,
-              chatStore: resolveChatStore(host, sessionId),
+              chatStore: getLiveChatStore(sessionId),
+              syncHostState: hostSwitchSync.refresh,
+              pinOtherSessions: pinOtherKnownSessions,
               syncHostEnabled: (enabled: boolean) =>
-                executeSessionCommand(
-                  host,
-                  sessionId,
-                  `/${TIER_COMMAND} ${enabled ? 'on' : 'off'}`,
-                ),
+                hostSwitchSync.set(sessionId, enabled).then((ok) => {
+                  if (ok) return true
+                  return executeSessionCommand(
+                    host,
+                    sessionId,
+                    `/${TIER_COMMAND} ${enabled ? 'on' : 'off'}`,
+                  )
+                }),
             }),
           },
           A2uiTierControl,
