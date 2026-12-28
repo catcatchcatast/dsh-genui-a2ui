@@ -68,12 +68,20 @@ export function installPendingAskSync(
     const byId = snap?.byId ?? {}
     const projs = snap?.projectionsBySession ?? {}
 
-    for (const sid of [...subs.keys()]) {
-      if (!Object.hasOwn(byId, sid)) drop(subs, sid)
+    if (subs.size > 0) {
+      for (const sid of [...subs.keys()]) {
+        if (!Object.hasOwn(byId, sid)) drop(subs, sid)
+      }
     }
 
     const want = new Map<string, PendingAskEntry>()
-    for (const [sid, sum] of Object.entries(byId)) {
+    for (const sid in byId) {
+      if (!Object.hasOwn(byId, sid)) continue
+      const sum = byId[sid]
+      if (sum?.running === false) {
+        if (subs.has(sid)) drop(subs, sid)
+        continue
+      }
       const store = host.resolveChatStore(sid)
       const prev = subs.get(sid)
       if (!store) drop(subs, sid)
@@ -81,7 +89,6 @@ export function installPendingAskSync(
         drop(subs, sid)
         subs.set(sid, { store, off: store.subscribe(sync) })
       }
-      if (sum?.running === false) continue
       const ask = store ? resolveActiveAskCall(store.getSnapshot()) : null
       if (ask?.phase === 'start') {
         want.set(sid, { callId: ask.callId, kind: classifyPendingAskKind(ask.ui, ask.title) })

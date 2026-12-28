@@ -941,7 +941,9 @@ export function useHorizontalScrollEdges(
   useEffect(() => {
     const el = ref.current
     if (!el) return
-    const sync = () => {
+    let rafId = 0
+    const measure = () => {
+      rafId = 0
       const canScrollLeft = el.scrollLeft > 2
       const canScrollRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 2
       setEdges((prev) =>
@@ -950,15 +952,27 @@ export function useHorizontalScrollEdges(
           : { canScrollLeft, canScrollRight },
       )
     }
-    sync()
-    el.addEventListener('scroll', sync, { passive: true })
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null
+    const schedule = () => {
+      if (rafId !== 0) return
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(measure)
+      } else {
+        measure()
+      }
+    }
+    schedule()
+    el.addEventListener('scroll', schedule, { passive: true })
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null
     ro?.observe(el)
     if (el.firstElementChild instanceof HTMLElement) {
       ro?.observe(el.firstElementChild)
     }
     return () => {
-      el.removeEventListener('scroll', sync)
+      if (rafId !== 0 && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      el.removeEventListener('scroll', schedule)
       ro?.disconnect()
     }
   }, [ref, depsKey])

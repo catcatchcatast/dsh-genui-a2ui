@@ -360,4 +360,55 @@ describe('installPendingAskSync', () => {
     })
     expect(afterRewind.view.active).toEqual([])
   })
+
+  it('skips resolveChatStore for idle sessions (running === false) and unsubscribes when a session stops', () => {
+    let listSnapshot: SessionListSnapshotLike = {
+      byId: {
+        s_active: { running: true },
+        s_idle_1: { running: false },
+        s_idle_2: { running: false },
+      },
+      projectionsBySession: {},
+    }
+    const listListeners = new Set<() => void>()
+    const notifyList = () => {
+      for (const listener of [...listListeners]) listener()
+    }
+    const activeChat = createChatStore({ nodes: new Map() })
+    const resolveChatStore = vi.fn((sid: string) => (sid === 's_active' ? activeChat : undefined))
+    const dispose = installPendingAskSync(
+      {
+        sessions: {
+          list: {
+            getSnapshot: () => listSnapshot,
+            subscribe: (listener) => {
+              listListeners.add(listener)
+              return () => {
+                listListeners.delete(listener)
+              }
+            },
+          },
+        },
+        resolveChatStore,
+      },
+      () => () => {},
+    )
+
+    expect(resolveChatStore).toHaveBeenCalledTimes(1)
+    expect(resolveChatStore).toHaveBeenCalledWith('s_active')
+
+    resolveChatStore.mockClear()
+    listSnapshot = {
+      byId: {
+        s_active: { running: false },
+        s_idle_1: { running: false },
+        s_idle_2: { running: false },
+      },
+      projectionsBySession: {},
+    }
+    notifyList()
+    expect(resolveChatStore).not.toHaveBeenCalled()
+
+    dispose()
+  })
 })
