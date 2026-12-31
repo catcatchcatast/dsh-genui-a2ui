@@ -1,5 +1,8 @@
-# 澶嶅埗姝ゆ枃浠跺埌浣犵殑 DSH 鎻掍欢浠撳簱鐨?`.github/workflows/release-dsh-plugin.yml`
-# 姣忔鎺ㄩ€?v* 鏍囩锛堜緥濡?`git tag v0.5.19 && git push --tags`锛夛紝鑷姩鏋勫缓骞剁敤 `npm pack` 鎵撳寘锛?# 鍚屾椂涓婁紶銆屽甫鐗堟湰鍙?.tgz銆嶄笌銆屽浐瀹氬悕绉?<鍖呭悕>.tgz銆嶅埌 GitHub Latest Release锛?# 渚?dsh-portable-installer 闆?git銆侀浂缂栬瘧绉掔骇鐩磋锛堜笖涓嶆秷鑰?GitHub API 閰嶉锛夈€?name: Release DSH Plugin Tarball
+# Automated GitHub Release workflow for DSH plugin tarballs.
+# Pushing a v* tag builds the plugin, runs npm pack, and uploads both
+# the versioned tarball and a fixed-name <package-name>.tgz to Latest Release
+# for zero-git, zero-compile installation via dsh-portable-installer.
+name: Release DSH Plugin Tarball
 
 on:
   push:
@@ -40,7 +43,8 @@ jobs:
         id: pack
         run: |
           TGZ="$(npm pack --ignore-scripts --silent | tail -n 1)"
-          # 鍘绘帀浣滅敤鍩熸枩鏉狅紙渚嬪 @lonejade/dsh-side-chat -> lonejade-dsh-side-chat.tgz锛?          FIXED="$(node -p "require('./package.json').name.replace(/^@/, '').replace('/', '-') + '.tgz'")"
+          # Strip leading scope and slash (e.g. @scope/pkg -> scope-pkg.tgz)
+          FIXED="$(node -p "require('./package.json').name.replace(/^@/, '').replace('/', '-') + '.tgz'")"
           cp "$TGZ" "$FIXED"
           echo "versioned=$TGZ" >> "$GITHUB_OUTPUT"
           echo "fixed=$FIXED" >> "$GITHUB_OUTPUT"
